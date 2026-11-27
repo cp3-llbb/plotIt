@@ -94,6 +94,7 @@ namespace plotIt {
 
       bool expandFiles();
       bool expandObjects(File& file, std::vector<Plot>& plots);
+      bool loadAllFiles(std::vector<Plot>::const_iterator plots_begin, std::vector<Plot>::const_iterator plots_end);
       bool loadAllObjects(File& file, std::vector<Plot>::const_iterator plots_begin, std::vector<Plot>::const_iterator plots_end);
       bool loadObject(File& file, const Plot& plot);
 

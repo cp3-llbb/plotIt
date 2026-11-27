@@ -5,6 +5,7 @@
 #include <boost/optional.hpp>
 
 #include <iostream>
+#include <unordered_map>
 
 #include <defines.h>
 #include <uuid.h>
@@ -152,10 +153,10 @@ namespace plotIt {
     Type type = MC;
 
     TObject* object = nullptr;
-    std::map<std::string, TObject*> objects;
+    std::unordered_map<std::string, std::shared_ptr<TObject>> objects;
 
-    std::vector<SystematicSet>* systematics;
-    std::map<std::string, std::vector<SystematicSet>> systematics_cache;
+    std::vector<SystematicSet>* systematics = nullptr;
+    std::unordered_map<std::string, std::vector<SystematicSet>> systematics_cache;
 
     int16_t order = std::numeric_limits<int16_t>::min();
 
