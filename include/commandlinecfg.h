@@ -15,6 +15,7 @@ class CommandLineCfg {
         bool do_yields = false;
         bool unblind = false;
         bool systematicsBreakdown = false;
+        unsigned int jobs = 1;
         std::string era = "";
 
     private:

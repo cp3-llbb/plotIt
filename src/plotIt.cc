@@ -23,7 +23,12 @@
 #include <fstream>
 #include <sstream>
 #include <set>
+#include <unordered_set>
 #include <iomanip>
+#include <atomic>
+#include <exception>
+#include <mutex>
+#include <thread>
 
 #include <cmath>
 #include "tclap/CmdLine.h"
@@ -1218,10 +1223,7 @@ namespace plotIt {
         if (!plot.is_rescaled)
           hist->Scale(factor);
 
-        for (auto& syst: *file.systematics) {
-          syst.update();
-          syst.scale(factor);
-        }
+        updateSystematics(*file.systematics, factor);
 
         // Retrieve yield and stat. error, taking overflow into account
         yield_sqerror.first = hist->IntegralAndError(0, hist->GetNbinsX() + 1, yield_sqerror.second);
@@ -1574,10 +1576,8 @@ namespace plotIt {
       if (CommandLineCfg::get().verbose)
           std::cout << "Loading plots " << std::distance(plots.begin(), plots_begin) << "-" << std::distance(plots.begin(), plots_end) << " of " << plots.size() << "..." << std::endl;
 
-      for (File& file: m_files) {
-        if (! loadAllObjects(file, plots_begin, plots_end))
-            return;
-      }
+      if (! loadAllFiles(plots_begin, plots_end))
+          return;
 
       if (CommandLineCfg::get().verbose)
           std::cout << "done." << std::endl;
@@ -1594,6 +1594,10 @@ namespace plotIt {
     }
 
     for (File& file: m_files) {
+      file.object = nullptr;
+      file.systematics = nullptr;
+      file.objects.clear();
+      file.systematics_cache.clear();
       file.handle.reset();
       file.friend_handles.clear();
     }
@@ -1604,6 +1608,67 @@ namespace plotIt {
     }
   }
 
+  bool plotIt::loadAllFiles(std::vector<Plot>::const_iterator plots_begin, std::vector<Plot>::const_iterator plots_end) {
+
+    const std::size_t n_jobs = std::min<std::size_t>(CommandLineCfg::get().jobs, m_files.size());
+
+    // Tree mode fills histograms through gROOT and TChain::Draw: keep it sequential
+    if (n_jobs <= 1 || m_config.mode == "tree") {
+      for (File& file: m_files) {
+        if (! loadAllObjects(file, plots_begin, plots_end))
+          return false;
+      }
+
+      return true;
+    }
+
+    for (File& file: m_files) {
+      file.object = nullptr;
+      file.systematics = nullptr;
+      file.objects.clear();
+      file.systematics_cache.clear();
+    }
+
+    std::atomic<std::size_t> next_file{0};
+    std::atomic<bool> success{true};
+    std::exception_ptr exception;
+    std::mutex exception_mutex;
+
+    auto worker = [&]() {
+      TDirectory::TContext context;
+
+      try {
+        while (success) {
+          std::size_t index = next_file++;
+          if (index >= m_files.size())
+            break;
+
+          if (! loadAllObjects(m_files[index], plots_begin, plots_end))
+            success = false;
+        }
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(exception_mutex);
+        if (! exception)
+          exception = std::current_exception();
+        success = false;
+      }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(n_jobs);
+    for (std::size_t i = 0; i < n_jobs; i++)
+      threads.emplace_back(worker);
+
+    for (auto& thread: threads)
+      thread.join();
+
+    if (exception)
+      std::rethrow_exception(exception);
+
+    return success;
+  }
+
+  // Can be called concurrently for different files: only modify 'file'
   bool plotIt::loadAllObjects(File& file, std::vector<Plot>::const_iterator plots_begin, std::vector<Plot>::const_iterator plots_end) {
 
     file.object = nullptr;
@@ -1627,10 +1692,8 @@ namespace plotIt {
           file.chain->Draw((plot.draw_string + ">>" + plot.uid + std::to_string(file.id)).c_str(), plot.selection_string.c_str());
 
           hist->SetDirectory(nullptr);
-          
-          file.objects.emplace(plot.uid, hist.get());
 
-          TemporaryPool::get().addRuntime(hist);
+          file.objects.emplace(plot.uid, hist);
         }
 
         return true;
@@ -1641,29 +1704,35 @@ namespace plotIt {
     if (! file.handle)
       return false;
 
+    file.systematics = nullptr;
     file.systematics_cache.clear();
+
+    std::vector<SystematicPtr> file_systematics;
+    if (file.type != DATA) {
+      for (auto& syst: m_systematics) {
+          if (std::regex_search(file.path, syst->on))
+              file_systematics.push_back(syst);
+      }
+    }
 
     for ( auto it = plots_begin; it != plots_end; ++it ) {
       const auto& plot = *it;
 
-      std::string plot_name = plot.name;
-
       // Rename plot name according to user's transformations
-      plot_name = applyRenaming(file.renaming_ops, plot_name);
+      std::string plot_name = applyRenaming(file.renaming_ops, plot.name);
 
-      TObject* obj = file.handle->Get(plot_name.c_str());
+      std::shared_ptr<TObject> obj = readObject(*file.handle, plot_name);
 
       if (obj) {
-        std::shared_ptr<TObject> cloned_obj(obj->Clone());
-        TemporaryPool::get().addRuntime(cloned_obj);
+        file.objects.emplace(plot.uid, obj);
 
-        file.objects.emplace(plot.uid, cloned_obj.get());
+        if (! file_systematics.empty()) {
+          std::shared_ptr<TObject> nominal(obj->Clone());
 
-        if (file.type != DATA) {
-          for (auto& syst: m_systematics) {
-              if (std::regex_search(file.path, syst->on))
-                  file.systematics_cache[plot.uid].push_back(syst->newSet(cloned_obj.get(), file, plot));
-          }
+          auto& sets = file.systematics_cache[plot.uid];
+          sets.reserve(file_systematics.size());
+          for (auto& syst: file_systematics)
+              sets.push_back(syst->newSet(nominal, file, plot));
         }
 
         continue;
@@ -1688,7 +1757,7 @@ namespace plotIt {
       throw exception;
     }
 
-    file.object = it->second;
+    file.object = it->second.get();
 
     file.systematics = & file.systematics_cache[plot.uid];
 
@@ -1805,7 +1874,7 @@ namespace plotIt {
 
     for (Plot& plot: glob_plots) {
         bool match = false;
-        std::vector<std::string> matched;
+        std::unordered_set<std::string> matched;
 
         for (const auto& content: file_content) {
 
@@ -1820,13 +1889,12 @@ namespace plotIt {
                 // The same object can be stored multiple time with a different key
                 // The iterator returns first the object with the highest key, which is the most recent object
                 // Check if we already have a plot with the same exact name
-                if (std::find_if(matched.begin(), matched.end(), [&content](const std::string& p) { return p == content; }) != matched.end()) {
+                if (! matched.insert(content).second) {
                     continue;
                 }
 
                 // Got it!
                 match = true;
-                matched.push_back(content);
                 plots.push_back(plot.Clone(content));
             }
         }
@@ -1877,6 +1945,8 @@ int main(int argc, char** argv) {
 
     TCLAP::SwitchArg systematicsBreakdownArg("b", "systs-breadown", "Print systematics details for each MC process separately in addition to the total contribution", cmd, false);
 
+    TCLAP::ValueArg<unsigned int> jobsArg("j", "jobs", "Number of threads used to read the input files, 0 to use all available cores (default: 1)", false, 1, "int", cmd);
+
     TCLAP::UnlabeledValueArg<std::string> configFileArg("configFile", "configuration file", true, "", "string", cmd);
 
     cmd.parse(argc, argv);
@@ -1908,6 +1978,15 @@ int main(int argc, char** argv) {
     CommandLineCfg::get().do_yields = yieldsArg.getValue();
     CommandLineCfg::get().unblind = unblindArg.getValue();
     CommandLineCfg::get().systematicsBreakdown = systematicsBreakdownArg.getValue();
+
+    unsigned int jobs = jobsArg.getValue();
+    if (jobs == 0)
+      jobs = std::max(1u, std::thread::hardware_concurrency());
+    CommandLineCfg::get().jobs = jobs;
+
+    // Must be done before any thread uses ROOT
+    if (jobs > 1)
+      ROOT::EnableThreadSafety();
 
     plotIt::plotIt p(outputPath);
     if (!p.parseConfigurationFile(configFileArg.getValue(), histogramsPath))

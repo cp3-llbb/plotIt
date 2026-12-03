@@ -212,4 +212,6 @@ namespace plotIt {
   TDirectory* getDirectory(TDirectoryFile* root, const boost::filesystem::path& directory, bool create = true);
 
     std::string applyRenaming(const std::vector<RenameOp>& ops, const std::string input);
+
+  std::shared_ptr<TObject> readObject(TDirectory& dir, const std::string& name);
 }
