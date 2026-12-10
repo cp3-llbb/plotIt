@@ -258,4 +258,16 @@ namespace plotIt {
 
       return result;
   }
+
+  std::shared_ptr<TObject> readObject(TDirectory& dir, const std::string& name) {
+      TObject* obj = dir.Get(name.c_str());
+      if (! obj)
+          return nullptr;
+
+      TH1* h = dynamic_cast<TH1*>(obj);
+      if (h && ! h->GetDirectory())
+          return std::shared_ptr<TObject>(obj);
+
+      return std::shared_ptr<TObject>(obj->Clone());
+  }
 }

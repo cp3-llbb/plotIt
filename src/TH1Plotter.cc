@@ -15,6 +15,8 @@
 #include <pool.h>
 #include <utilities.h>
 
+#include <unordered_set>
+
 namespace plotIt {
 
     /*!
@@ -316,12 +318,7 @@ namespace plotIt {
         global_summary.add(file.type, summary);
 
         // Update all systematics for this file
-        for (auto& syst: *file.systematics) {
-          syst.update();
-
-          syst.scale(factor);
-          syst.rebin(plot.rebin);
-        }
+        updateSystematics(*file.systematics, factor, plot.rebin);
 
       } else {
         SummaryItem summary;
@@ -331,17 +328,20 @@ namespace plotIt {
         global_summary.add(file.type, summary);
       }
 
-      h->Rebin(plot.rebin);
+      if (plot.rebin > 1)
+        h->Rebin(plot.rebin);
 
       // Add overflow to first and last bin if requested
       if (plot.show_overflow) {
         addOverflow(h, file.type, plot);
 
         if (file.type != DATA) {
+            std::unordered_set<TObject*> done;
             for (auto& syst: *file.systematics) {
-                addOverflow(static_cast<TH1*>(syst.nominal_shape.get()), file.type, plot);
-                addOverflow(static_cast<TH1*>(syst.up_shape.get()), file.type, plot);
-                addOverflow(static_cast<TH1*>(syst.down_shape.get()), file.type, plot);
+                for (TObject* shape: {syst.nominal_shape.get(), syst.up_shape.get(), syst.down_shape.get()}) {
+                    if (done.insert(shape).second)
+                        addOverflow(static_cast<TH1*>(shape), file.type, plot);
+                }
             }
         }
       }
@@ -350,11 +350,11 @@ namespace plotIt {
     std::shared_ptr<TH1> h_data;
     std::string data_drawing_options;
 
-    std::vector<File> signal_files;
+    std::vector<const File*> signal_files;
 
     for (auto& file: m_plotIt.getFiles()) {
       if (file.type == SIGNAL) {
-        signal_files.push_back(file);
+        signal_files.push_back(&file);
       } else if (file.type == DATA) {
         if (! h_data.get()) {
           h_data.reset(dynamic_cast<TH1*>(file.object->Clone()));
@@ -485,8 +485,8 @@ namespace plotIt {
 
     // Store all the histograms to draw, and find the one with the highest maximum
     std::vector<std::pair<TObject*, std::string>> toDraw = { std::make_pair(h_data.get(), data_drawing_options) };
-    for (File& signal: signal_files) {
-      toDraw.push_back(std::make_pair(signal.object, m_plotIt.getPlotStyle(signal)->drawing_options));
+    for (const File* signal: signal_files) {
+      toDraw.push_back(std::make_pair(signal->object, m_plotIt.getPlotStyle(*signal)->drawing_options));
     }
 
     for (auto& mc_stack: mc_stacks) {
@@ -635,9 +635,9 @@ namespace plotIt {
     }
 
     // Then signal
-    for (File& signal: signal_files) {
-      std::string options = m_plotIt.getPlotStyle(signal)->drawing_options + " same";
-      signal.object->Draw(options.c_str());
+    for (const File* signal: signal_files) {
+      std::string options = m_plotIt.getPlotStyle(*signal)->drawing_options + " same";
+      signal->object->Draw(options.c_str());
     }
 
     // And finally data
@@ -987,13 +987,12 @@ namespace plotIt {
     auto x_axis_range = plot.log_x ? plot.log_x_axis_range : plot.x_axis_range;
 
     if (x_axis_range.valid()) {
-      std::shared_ptr<TH1> copy(dynamic_cast<TH1*>(h->Clone()));
-      copy->SetDirectory(nullptr);
-      copy->GetXaxis()->SetRangeUser(x_axis_range.start, x_axis_range.end);
+      TAxis axis(*h->GetXaxis());
+      axis.SetRangeUser(x_axis_range.start, x_axis_range.end);
 
       // Find first and last bin corresponding to the given range
-      first_bin = copy->GetXaxis()->GetFirst();
-      last_bin = copy->GetXaxis()->GetLast();
+      first_bin = axis.GetFirst();
+      last_bin = axis.GetLast();
     }
 
     // GetBinError returns sqrt(SumW2) for a given bin

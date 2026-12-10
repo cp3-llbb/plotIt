@@ -3,6 +3,7 @@
 #include <string>
 #include <memory>
 #include <regex>
+#include <vector>
 
 namespace YAML {
     class Node;
@@ -32,27 +33,20 @@ namespace plotIt {
         std::shared_ptr<TObject> up_shape;
         std::shared_ptr<TObject> down_shape;
 
-        void update();
-
-        /**
-         * Assume objects are histograms and scale them by the specified factor
-         **/
-        void scale(float factor);
-
-        /**
-         * Assume objects are histograms and rebin them by the specified factor
-         **/
-        void rebin(size_t factor);
-
         std::string name() const;
         std::string prettyName() const;
 
+        std::shared_ptr<TObject> workingCopy(const std::shared_ptr<TObject>& true_shape) const;
+
         private:
         friend struct Systematic;
+        friend void updateSystematics(std::vector<SystematicSet>& sets, float factor, size_t rebin);
 
         SystematicSet(Systematic&);
         Systematic* parent;
     };
+
+    void updateSystematics(std::vector<SystematicSet>& sets, float factor, size_t rebin = 1);
 
     struct Systematic {
 
@@ -61,16 +55,20 @@ namespace plotIt {
         std::regex on;
 
         /**
-         * Apply the systematic on the given set
+         * Build the up and down working shapes of the set, unscaled. The
+         * working nominal shape is already set, and must not be modified.
          **/
         virtual void apply(SystematicSet&);
 
         /**
          * Load from the file the necessary objects. Default implementation only
-         * clones the nominal histograms. Up and down variation are computed when
+         * uses the nominal histogram. Up and down variation are computed when
          * apply is called.
+         *
+         * 'nominal' is an unscaled copy of the nominal object. It must not be
+         * modified, since it is shared by all the systematics of a file.
          */
-        virtual SystematicSet newSet(TObject* nominal, File& file, const Plot& plot);
+        virtual SystematicSet newSet(const std::shared_ptr<TObject>& nominal, File& file, const Plot& plot);
     };
 
     struct ConstantSystematic: public Systematic {
@@ -100,7 +98,7 @@ namespace plotIt {
 
     struct ShapeSystematic: public Systematic {
         ShapeSystematic(const YAML::Node& node);
-        virtual SystematicSet newSet(TObject* nominal, File& file, const Plot& plot) override;
+        virtual SystematicSet newSet(const std::shared_ptr<TObject>& nominal, File& file, const Plot& plot) override;
     };
 
     class SystematicFactory {
